@@ -26,6 +26,8 @@ from torch import Tensor
 import wandb
 import tiktoken
 
+from attention_backend import flash_attention, load_attention_backend
+
 _script_start = time.time()
 
 # =============================================================================
@@ -110,27 +112,13 @@ class DummyWandb:
     def finish(self): pass
 
 # =============================================================================
-# Flash Attention (FA3 on Hopper)
+# Flash Attention backend selection
 # =============================================================================
-
-def _load_fa3():
-    if not torch.cuda.is_available():
-        return None
-    try:
-        major, _ = torch.cuda.get_device_capability()
-        if major != 9:
-            return None
-        os.environ["HF_HUB_DISABLE_PROGRESS_BARS"] = "1"
-        from kernels import get_kernel
-        return get_kernel('varunneal/flash-attention-3').flash_attn_interface
-    except Exception:
-        return None
-
-_fa3 = _load_fa3()
+_attention_backend = load_attention_backend()
 
 def flash_attn_func(q, k, v, causal=False, window_size=(-1, -1)):
-    """Flash Attention for training (FA3 only). q,k,v: (B, T, H, D)."""
-    return _fa3.flash_attn_func(q, k, v, causal=causal, window_size=window_size)
+    """Flash Attention wrapper. q,k,v: (B, T, H, D)."""
+    return flash_attention(_attention_backend, q, k, v, causal=causal, window_size=window_size)
 
 flash_attn = SimpleNamespace(flash_attn_func=flash_attn_func)
 
@@ -414,7 +402,7 @@ def muon_step_fused(stacked_grads, stacked_params, momentum_buffer, second_momen
     stacked_params.sub_(lr * g + lr * wd * stacked_params * mask)
 
 class DistMuonAdamW(torch.optim.Optimizer):
-    """Distributed MuonAdamW with ZeRO-2 style sharding."""
+    """MuonAdamW with a local single-process fallback and ZeRO-2 sharding for DDP."""
     def __init__(self, param_groups):
         super().__init__(param_groups, defaults={})
         self._adamw_step_t = torch.tensor(0.0)
@@ -427,6 +415,70 @@ class DistMuonAdamW(torch.optim.Optimizer):
         self._muon_lr_t = torch.tensor(0.0)
         self._muon_wd_t = torch.tensor(0.0)
         self._muon_beta2_t = torch.tensor(0.0)
+
+    def _step_adamw_local(self, group):
+        for p in group['params']:
+            grad = p.grad
+            if grad is None:
+                continue
+            state = self.state[p]
+            if not state:
+                state['step'] = 0
+                state['exp_avg'] = torch.zeros_like(p)
+                state['exp_avg_sq'] = torch.zeros_like(p)
+            state['step'] += 1
+            self._adamw_step_t.fill_(state['step'])
+            self._adamw_lr_t.fill_(group['lr'])
+            self._adamw_beta1_t.fill_(group['betas'][0])
+            self._adamw_beta2_t.fill_(group['betas'][1])
+            self._adamw_eps_t.fill_(group['eps'])
+            self._adamw_wd_t.fill_(group['weight_decay'])
+            adamw_step_fused(
+                p,
+                grad,
+                state['exp_avg'],
+                state['exp_avg_sq'],
+                self._adamw_step_t,
+                self._adamw_lr_t,
+                self._adamw_beta1_t,
+                self._adamw_beta2_t,
+                self._adamw_eps_t,
+                self._adamw_wd_t,
+            )
+
+    def _step_muon_local(self, group):
+        params = [p for p in group['params'] if p.grad is not None]
+        if not params:
+            return
+        p = params[0]
+        shape, device, dtype = p.shape, p.device, p.dtype
+        count = len(params)
+        state = self.state[p]
+        if "momentum_buffer" not in state:
+            state["momentum_buffer"] = torch.zeros(count, *shape, dtype=dtype, device=device)
+        if "second_momentum_buffer" not in state:
+            s = (count, shape[-2], 1) if shape[-2] >= shape[-1] else (count, 1, shape[-1])
+            state["second_momentum_buffer"] = torch.zeros(s, dtype=dtype, device=device)
+        red_dim = -1 if shape[-2] >= shape[-1] else -2
+        stacked_params = torch.stack(params)
+        stacked_grads = torch.stack([p.grad for p in params])
+        self._muon_momentum_t.fill_(group["momentum"])
+        self._muon_beta2_t.fill_(group["beta2"])
+        self._muon_lr_t.fill_(group["lr"] * max(1.0, shape[-2] / shape[-1])**0.5)
+        self._muon_wd_t.fill_(group["weight_decay"])
+        muon_step_fused(
+            stacked_grads,
+            stacked_params,
+            state["momentum_buffer"],
+            state["second_momentum_buffer"],
+            self._muon_momentum_t,
+            self._muon_lr_t,
+            self._muon_wd_t,
+            self._muon_beta2_t,
+            group["ns_steps"],
+            red_dim,
+        )
+        torch._foreach_copy_(params, list(stacked_params.unbind(0)))
 
     def _reduce_adamw(self, group, world_size):
         infos = {}
@@ -520,6 +572,14 @@ class DistMuonAdamW(torch.optim.Optimizer):
 
     @torch.no_grad()
     def step(self):
+        if not dist.is_initialized() or dist.get_world_size() == 1:
+            for group in self.param_groups:
+                if group['kind'] == 'adamw':
+                    self._step_adamw_local(group)
+                elif group['kind'] == 'muon':
+                    self._step_muon_local(group)
+            return
+
         rank, world_size = dist.get_rank(), dist.get_world_size()
         reduce_infos = []
         for group in self.param_groups:
@@ -653,11 +713,8 @@ if device_type == "cuda":
     elif "a100" in gpu_name: gpu_peak_flops = 312e12
     elif "4090" in gpu_name: gpu_peak_flops = 165.2e12
 
-# FA3 status
-if _fa3 is not None:
-    print0("Using Flash Attention 3 (Hopper GPU detected)")
-else:
-    raise RuntimeError("Flash Attention 3 is required but not available. A Hopper (sm90) GPU is needed.")
+# Attention backend status
+print0(f"Using attention backend: {_attention_backend['name']} ({_attention_backend['detail']})")
 
 # wandb
 run_name = args.run if args.run else time.strftime("%Y%m%d_%H%M%S")
@@ -870,4 +927,3 @@ print0(f"Total wall time: {total_wall_time:.2f}s ({total_wall_time/60:.2f}m)")
 wandb_run.finish()
 if dist.is_initialized():
     dist.destroy_process_group()
-
